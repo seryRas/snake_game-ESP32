@@ -1,0 +1,9 @@
+# ESP-IDF build & generated artifacts
+build/
+sdkconfig.old
+managed_components/
+
+# Editor / OS temp files
+*.swp
+*~
+.DS_Store
