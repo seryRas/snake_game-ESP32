@@ -1,0 +1,310 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[slovak]{babel}
+\usepackage{lmodern}
+\usepackage[a4paper,vmargin=2.0cm,hmargin=2.2cm]{geometry}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{float}
+\usepackage{amsmath}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,babel}
+\usepackage[hidelinks,unicode]{hyperref}
+
+\setlength{\parskip}{0.45em}
+\setlength{\parindent}{0pt}
+\emergencystretch=1.5em
+
+\definecolor{fitblue}{RGB}{0,115,177}
+\definecolor{accentgreen}{RGB}{30,150,70}
+\definecolor{accentred}{RGB}{200,40,35}
+\definecolor{accentyellow}{RGB}{210,165,0}
+\definecolor{accentcyan}{RGB}{30,140,185}
+\definecolor{ledoff}{RGB}{235,235,240}
+\definecolor{blockbg}{RGB}{245,248,252}
+
+\begin{document}
+
+\begin{titlepage}
+    \centering
+
+    \rule{\textwidth}{0.6pt}
+
+    \vspace{1.4cm}
+    \includegraphics[width=0.62\textwidth]{fit_logo.png}\par
+
+    \vspace{2.2cm}
+    {\large Mikroprocesorové a vestavěné systémy (IMP)\par}
+    \vspace{0.8cm}
+    {\Huge\bfseries Herná konzola pre hru „HAD“\\na platforme ESP32\par}
+    \vspace{0.5cm}
+    {\Large s rozširujúcim modulom Analog RGB LED Shield\par}
+    \vspace{1.0cm}
+    {\large Projektová dokumentácia\par}
+
+    \vfill
+    \begin{tabular}{@{}ll@{}}
+        \textbf{Autor:} & Rastislav Šerý (\texttt{xseryra00}) \\
+    \end{tabular}
+    \vspace{1cm}
+\end{titlepage}
+
+% ============================================================================
+\section{Úvod}
+
+Cieľom projektu bolo vytvoriť jednoduchú hernú konzolu pre hru \textbf{HAD} na vývojovej doske \textbf{Wemos D1 R32} (SoC ESP32) s nasadeným modulom \textbf{Analog RGB LED Shield} ($16 \times 8$ analógových RGB LED a 4 tlačidlá). Firmvér je napísaný v jazyku C nad rámcom \textbf{ESP-IDF} (v6.1.1) a FreeRTOS.
+
+Riešenie pokrýva časové multiplexovanie LED matice pomocou dekodéra \texttt{74HCT154} a 12-bitového PWM budiča \texttt{TLC5947} cez SPI, samotnú hru HAD s premennou dĺžkou hada (dobré a otrávené jablká, smrť pod 5 dielikov), ovládanie štyrmi tlačidlami vrátane menu obtiažnosti a pauzy a doplnkové grafické efekty.
+
+% ============================================================================
+\section{Hardvérové riešenie}
+
+Rozširujúci modul \textbf{Analog RGB LED Shield} sa priamo nasadzuje na dosku Wemos D1 R32. Obsahuje 128 RGB LED so spoločnou anódou usporiadaných do 16 stĺpcov a 8 riadkov. Výber aktívneho stĺpca rieši dekodér 4-na-16 \texttt{74HCT154} spolu s P-kanálovými MOSFETmi, ktoré privádzajú 5\,V napájanie na spoločné anódy vybraného stĺpca. Obsah 8 RGB LED v aktívnom stĺpci (24 kanálov) riadi obvod \texttt{TLC5947} s 12-bitovou PWM presnosťou (0--4095), do ktorého ESP32 zapisuje 288 bitov (36 bajtov) cez rozhranie SPI3 pri frekvencii 30\,MHz.
+
+Štyri tlačidlá \texttt{SW1}--\texttt{SW4} na boku shieldu spínajú priamo proti \texttt{GND} bez externých pull-up rezistorov, preto sú na príslušných pinoch ESP32 zapnuté interné pull-upy (logika \textit{active-LOW}). Kompletné zapojenie pinov je v tabuľke~\ref{tab:pinout} a bloková schéma na obrázku~\ref{fig:hw_block}.
+
+\begin{table}[H]
+    \centering
+    \caption{Prepojenie vývodov ESP32 s komponentmi modulu Analog RGB LED Shield}
+    \label{tab:pinout}
+    \footnotesize
+    \begin{tabularx}{\textwidth}{@{}lllX@{}}
+        \toprule
+        \textbf{Komponent}    & \textbf{Signál / vývod}                                              & \textbf{ESP32 GPIO / zdroj}                        & \textbf{Funkcia a režim}                                         \\
+        \midrule
+        \texttt{74HCT154BQ}   & \texttt{ADR0}--\texttt{ADR3} (\texttt{A0}--\texttt{A3})              & GPIO 25, 17, 16, 27                                & Výstup — 4-bit adresa stĺpca (\texttt{Y0}--\texttt{Y15})         \\
+        \texttt{74HCT154BQ}   & \texttt{\#EN} (\texttt{\={E}0}, \texttt{\={E}1})                     & GPIO 14                                            & Výstup (active-LOW) — povolenie dekodéra                         \\
+        \texttt{NTJD4152PT2G} & \texttt{COL0\_SEL}--\texttt{COL15\_SEL}                              & z \texttt{74HCT154} (\texttt{Y0}--\texttt{Y15})    & P-MOSFET — spína 5\,V na \texttt{COL0\_PWR}--\texttt{COL15\_PWR} \\
+        \midrule
+        \texttt{TLC5947RHBT}  & \texttt{SPI\_MOSI} (\texttt{SIN}), \texttt{SPI\_CLK} (\texttt{SCLK}) & GPIO 23, 18                                        & Výstup (SPI3, 30\,MHz) — zápis 288-bit rámca                     \\
+        \texttt{TLC5947RHBT}  & \texttt{XLAT}, \texttt{\#BLANK} (\texttt{BLANK})                     & GPIO 13, 12                                        & Výstup — latch a vypnutie \texttt{OUT0}--\texttt{OUT23}          \\
+        RGB LED matica        & \texttt{ROW0}--\texttt{ROW7} (\texttt{R}, \texttt{G}, \texttt{B})    & z \texttt{TLC5947} (\texttt{OUT0}--\texttt{OUT23}) & 24 PWM katódových kanálov (8 RGB LED v stĺpci)                   \\
+        \midrule
+        Tlačidlá              & \texttt{SW1}, \texttt{SW2}, \texttt{SW3}, \texttt{SW4}               & GPIO 22, 21, 26, 4                                 & Vstup (pull-up, na \texttt{GND}) — pauza, menu, vľavo, vpravo    \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \begin{tikzpicture}[
+        scale=0.78, transform shape,
+        box/.style={draw=fitblue!80!black, fill=blockbg, rounded corners=3pt, thick,
+                align=center, minimum height=1.1cm, inner sep=6pt, font=\small},
+        arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!75},
+        lbl/.style={font=\scriptsize\ttfamily, fill=white, inner sep=1.5pt, align=center}
+        ]
+        \node[box, minimum width=3.0cm, minimum height=3.9cm, fill=fitblue!10] (esp) at (0, 0)
+        {\textbf{ESP32}\\Wemos D1 R32\\[4pt]\scriptsize SPI3 (30\,MHz)\\\scriptsize GPIO + Pull-up\\\scriptsize \texttt{esp\_timer}};
+
+        \node[box, minimum width=3.0cm] (dec) at (6.6, 1.45)
+        {\textbf{74HCT154}\\Dekodér 4-na-16\\+ P-MOSFETy};
+
+        \node[box, minimum width=3.0cm] (tlc) at (6.6, 0.0)
+        {\textbf{TLC5947}\\24-kan. 12-bit\\PWM budič};
+
+        \node[box, minimum width=3.0cm, fill=accentgreen!8] (btn) at (6.6, -1.45)
+        {\textbf{Tlačidlá SW1--SW4}\\Active-LOW na GND};
+
+        \node[box, minimum width=3.0cm, minimum height=2.6cm, fill=accentyellow!10] (mat) at (13.4, 0.72)
+        {\textbf{RGB LED matica}\\$16 \times 8$ pixelov\\[4pt]\scriptsize 16 stĺpcov (anódy)\\\scriptsize 8 riadkov $\times$ RGB};
+
+        \draw[arr] (1.5, 1.45) -- node[lbl, above]{ADR0..3, \#EN} (dec.west);
+        \draw[arr] (1.5, 0.0)  -- node[lbl, above]{MOSI, SCLK\\XLAT, \#BLANK} (tlc.west);
+        \draw[arr] (btn.west)  -- node[lbl, above]{GPIO22, 21, 26, 4} (1.5, -1.45);
+
+        \draw[arr] (dec.east) -- node[lbl, above]{COL0..15 (5\,V)} (11.9, 1.45);
+        \draw[arr] (tlc.east) -- node[lbl, below]{OUT0..23 (R,G,B)} (11.9, 0.0);
+    \end{tikzpicture}
+    \caption{Bloková schéma prepojenia dosky Wemos D1 R32 s modulom Analog RGB LED Shield.}
+    \label{fig:hw_block}
+\end{figure}
+
+\textbf{Časový multiplex:} Displej sa obnovuje frekvenciou 60\,Hz, čo znamená prepínanie 960 stĺpcov za sekundu (každý stĺpec svieti $1041\,\mu\text{s}$). Pri každom tiku časovača \texttt{onScanTick()} sa najskôr vypnú všetky stĺpce (\texttt{\#EN = 1}), odošle sa 36 bajtov pre nový stĺpec cez SPI a vykoná sa \texttt{BLANK}/\texttt{XLAT} latch ($1\,\mu\text{s}$), nastaví sa adresa \texttt{ADR0..3} a až potom sa stĺpec zapne (\texttt{\#EN = 0}). Tento postup spoľahlivo zabraňuje presvitaniu susedných pixelov (\textit{ghostingu}). Keďže kanály \texttt{TLC5947} sú zapojené od spodného riadku \texttt{ROW7} po horný \texttt{ROW0}, mapujú sa v tabuľkách \texttt{MAP\_R}, \texttt{MAP\_G} a \texttt{MAP\_B} na prirodzené súradnice ($y=0$ hore).
+
+% ============================================================================
+\section{Softvérová architektúra a implementácia}
+
+\subsection{Štruktúra projektu}
+
+Kód v priečinku \texttt{main/} je rozdelený do piatich modulov s jasne oddelenou zodpovednosťou (tabuľka~\ref{tab:modules}).
+
+\begin{table}[H]
+    \centering
+    \caption{Rozdelenie firmvéru do modulov v priečinku \texttt{main/}}
+    \label{tab:modules}
+    \small
+    \begin{tabularx}{\textwidth}{@{}lX@{}}
+        \toprule
+        \textbf{Modul}        & \textbf{Úloha}                                                                                                                        \\
+        \midrule
+        \texttt{tlc5947.h/.c} & SPI3 komunikácia s \texttt{TLC5947}, zbalenie 24 $\times$ 12-bitových hodnôt MSB-first a \texttt{BLANK}/\texttt{XLAT} latch.          \\
+        \texttt{display.h/.c} & 60\,Hz multiplex (\texttt{esp\_timer}), double-buffering, gamma korekcia + jas (35\,\%), bitmapové fonty $3 \times 5$ a $4 \times 5$. \\
+        \texttt{buttons.h/.c} & Čítanie \texttt{SW1}--\texttt{SW4} s internými pull-upmi, 25\,ms softvérový debounce a detekcia stisku (\texttt{justPressed}).        \\
+        \texttt{snake.h/.c}   & Stavový automat, pravidlá hry HAD, vstupná fronta, používateľské rozhranie a grafické efekty.                                         \\
+        \texttt{main.c}       & Inicializácia modulov a hlavná 50\,Hz slučka (\texttt{vTaskDelayUntil}, perióda 20\,ms).                                              \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\textbf{Displej a tlačidlá:} Modul \texttt{display.c} používa dvojitý framebuffer (\texttt{frontBuf} pre multiplex, \texttt{backBuf} pre vykresľovanie hry). Po dokreslení snímky funkcia \texttt{swapBuffers()} pod spinlockom \texttt{fbLock} atomicky prehodí buffery, takže obraz sa pri zápise netrhá. Pre plynulé farebné prechody používa \texttt{rgb8To12()} celočíselnú gamma krivku ($\gamma = 2{,}0$) s globálnym jasom 35\,\%. Modul \texttt{buttons.c} vyhodnocuje zmeny pinov cez \texttt{esp\_timer\_get\_time()} s 25\,ms debouncingom a pri každom stabilnom stlačení nastaví bit v \texttt{justPressed} presne na jeden tick.
+
+\subsection{Stavový automat a ovládanie}
+
+Aplikácia v \texttt{snake.c} pracuje so šiestimi stavmi (obrázok~\ref{fig:fsm}): výber obtiažnosti (\texttt{STATE\_MENU}), 650\,ms nábeh pred štartom (\texttt{STATE\_READY}), samotná hra (\texttt{STATE\_PLAYING}), pauza (\texttt{STATE\_PAUSED}), koniec hry (\texttt{STATE\_GAME\_OVER}) a výhra (\texttt{STATE\_VICTORY}).
+
+\begin{figure}[H]
+    \centering
+    \begin{tikzpicture}[
+        scale=0.84, transform shape,
+        st/.style={draw=fitblue!85!black, fill=blockbg, rounded corners=6pt, thick,
+                align=center, minimum width=2.5cm, minimum height=0.95cm, font=\small\bfseries},
+        arr/.style={-{Stealth[length=2.2mm]}, thick, draw=black!80},
+        elbl/.style={font=\scriptsize, fill=white, inner sep=1.5pt, align=center}
+        ]
+        \node[st, fill=accentyellow!15] (menu)  {STATE\_MENU};
+        \node[st, right=2.0cm of menu]  (ready) {STATE\_READY};
+        \node[st, right=2.2cm of ready, fill=accentgreen!14] (play) {STATE\_PLAYING};
+        \node[st, above=1.4cm of play, fill=accentcyan!14] (pause) {STATE\_PAUSED};
+        \node[st, below=1.6cm of ready, fill=accentred!14] (over) {STATE\_GAME\_OVER};
+        \node[st, below=1.6cm of play, fill=accentgreen!25] (win) {STATE\_VICTORY};
+
+        \draw[arr] ([yshift=4pt]menu.east) -- node[elbl, above]{\texttt{SW1}} ([yshift=4pt]ready.west);
+        \draw[arr] ([yshift=-4pt]ready.west) -- node[elbl, below]{\texttt{SW2}} ([yshift=-4pt]menu.east);
+        \draw[arr] (ready) -- node[elbl, above]{650\,ms / \texttt{SW3,4}} (play);
+
+        \draw[arr] ([xshift=-6pt]play.north) -- node[elbl, left]{\texttt{SW1}} ([xshift=-6pt]pause.south);
+        \draw[arr] ([xshift=6pt]pause.south) -- node[elbl, right]{\texttt{SW1}} ([xshift=6pt]play.north);
+        \draw[arr] (pause.west) -| node[elbl, pos=0.25, above]{\texttt{SW2}} ([xshift=-8pt]menu.north);
+        \draw[arr] (play.north west) to[bend right=25] node[elbl, above]{\texttt{SW2}} ([xshift=10pt]menu.north);
+
+        \draw[arr] (play.south west) -- node[elbl, pos=0.48, fill=white]{kolízia /\\dĺžka $< 5$} (over.north east);
+        \draw[arr] (play.south) -- node[elbl, right]{plná plocha} (win.north);
+
+        \draw[arr] (over.north) -- node[elbl, left]{\texttt{SW1}\\(reštart)} (ready.south);
+        \draw[arr] (over.west) -| node[elbl, pos=0.25, above]{\texttt{SW2}} ([xshift=8pt]menu.south);
+        \draw[arr] (win.south) -- ++(0,-0.45) -| node[elbl, pos=0.25, below]{\texttt{SW2}} ([xshift=-8pt]menu.south);
+    \end{tikzpicture}
+    \caption{Stavový automat hry HAD a prechody medzi stavmi.}
+    \label{fig:fsm}
+\end{figure}
+
+Spodné dve tlačidlá (\texttt{SW3}, \texttt{SW4}) slúžia na otáčanie hada o $90^\circ$ z jeho pohľadu, horné dve (\texttt{SW1}, \texttt{SW2}) riadia pauzu, štart a návrat do menu (tabuľka~\ref{tab:controls}). Relatívne otáčanie vylučuje otočku o $180^\circ$ do vlastného tela a dvojprvková fronta \texttt{turnQueue} zabezpečí, že sa nestratia ani dva rýchle stisky medzi krokmi.
+
+\begin{table}[H]
+    \centering
+    \caption{Funkcie tlačidiel \texttt{SW1}--\texttt{SW4} v jednotlivých stavoch hry}
+    \label{tab:controls}
+    \small
+    \begin{tabularx}{\textwidth}{@{}lXXXX@{}}
+        \toprule
+        \textbf{Tlačidlo}     & \textbf{Menu}     & \textbf{Hra}               & \textbf{Pauza} & \textbf{Koniec hry} \\
+        \midrule
+        \texttt{SW1} (GPIO22) & Spustiť hru       & Pauza                      & Pokračovať     & Rýchly reštart      \\
+        \texttt{SW2} (GPIO21) & ---               & Návrat do menu             & Návrat do menu & Návrat do menu      \\
+        \texttt{SW3} (GPIO26) & Znížiť obtiažnosť & Otočiť vľavo ($90^\circ$)  & ---            & ---                 \\
+        \texttt{SW4} (GPIO4)  & Zvýšiť obtiažnosť & Otočiť vpravo ($90^\circ$) & ---            & ---                 \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\subsection{Pravidlá hry a grafické efekty}
+
+\begin{itemize}[leftmargin=1.4em,itemsep=0.2em]
+    \item \textbf{Herné pravidlá:} Plocha má pevné steny (náraz do okraja alebo do seba ukončí hru). Had začína s dĺžkou 5 článkov. Zjedenie \textbf{modrého jablka} dĺžku zväčší o $+1$, zjedenie \textbf{červeného (otráveného) jablka} ju skráti o $-1$ — ak dĺžka klesne pod 5, had zahynie. Červené jablko sa nikdy neobjaví priamo pred hlavou hada a po 22 krokoch sa presunie na iné voľné miesto. Ak had zaplní celú plochu (128 políčok) alebo už nezostane voľné políčko pre nové modré jablko, hráč \textbf{vyhráva}. Výsledné skóre je $\max(0,\; \text{dĺžka} - 5)$.
+    \item \textbf{Obtiažnosť:} V menu možno vybrať 4 rýchlosti pohybu hada (doba kroku 360, 280, 200 alebo 140\,ms).
+    \item \textbf{Grafické efekty:} Hlavná slučka beží na 50\,FPS nezávisle od rýchlosti hada. Telo hada je zelené so svetlomodrou hlavou, obe jablká pulzujú trojuholníkovou vlnou (\texttt{pulseEffect}, modré pomaly 900\,ms, červené rýchlejšie 460\,ms). Po zjedení sa objaví krátka $3 \times 3$ žiara a po modrom jablku prebehne telom tyrkysová vlna. V pauze sa plocha stmaví a v strede pulzuje 2\,px široký symbol \texttt{||} (obrázok~\ref{fig:ui_preview}). Pri prehre had zabliká, rozpadne sa a potom sa zobrazí skóre; pri výhre prebehne dúhová HSV animácia.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \begin{tikzpicture}[scale=0.39]
+            \foreach \x in {0,...,15} {
+                    \foreach \y in {0,...,7} {
+                            \fill[ledoff, rounded corners=1pt] (\x, 7-\y) rectangle (\x+0.88, 7-\y+0.88);
+                        }
+                }
+            \foreach \x/\y in {2/3, 3/2, 3/4, 13/3, 12/2, 12/4} {
+                    \fill[black!45, rounded corners=1pt] (\x, 7-\y) rectangle (\x+0.88, 7-\y+0.88);
+                }
+            \foreach \x/\y in {
+                    6/1,7/1,8/1,9/1, 9/2, 6/3,7/3,8/3,9/3, 6/4, 6/5,7/5,8/5,9/5
+                } {
+                    \fill[accentyellow, rounded corners=1pt] (\x, 7-\y) rectangle (\x+0.88, 7-\y+0.88);
+                }
+            \foreach \x in {3,6} {
+                    \fill[accentyellow, rounded corners=1pt] (\x, 0) rectangle (\x+0.88, 0.88);
+                }
+            \foreach \x in {9,12} {
+                    \fill[black!25, rounded corners=1pt] (\x, 0) rectangle (\x+0.88, 0.88);
+                }
+        \end{tikzpicture}
+        \caption{Menu — voľba obtiažnosti 2 ($4 \times 5$ font)}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}[b]{0.48\textwidth}
+        \centering
+        \begin{tikzpicture}[scale=0.39]
+            \foreach \x in {0,...,15} {
+                    \foreach \y in {0,...,7} {
+                            \fill[ledoff, rounded corners=1pt] (\x, 7-\y) rectangle (\x+0.88, 7-\y+0.88);
+                        }
+                }
+            \foreach \x/\y in {2/2,3/2,4/2,4/3} {
+                    \fill[accentgreen!35, rounded corners=1pt] (\x, 7-\y) rectangle (\x+0.88, 7-\y+0.88);
+                }
+            \fill[accentcyan!45, rounded corners=1pt] (4, 7-4) rectangle (4.88, 7-4+0.88);
+            \fill[blue!35, rounded corners=1pt] (12, 7-2) rectangle (12.88, 7-2+0.88);
+            \fill[accentred!35, rounded corners=1pt] (13, 7-6) rectangle (13.88, 7-6+0.88);
+            \foreach \x in {5,6,9,10} {
+                    \foreach \y in {2,3,4,5} {
+                            \fill[accentcyan, rounded corners=1pt] (\x, 7-\y) rectangle (\x+0.88, 7-\y+0.88);
+                        }
+                }
+        \end{tikzpicture}
+        \caption{Pauza — stmavená plocha a ikonka \texttt{||}}
+    \end{subfigure}
+    \caption{Rozloženie prvkov na $16 \times 8$ RGB LED matici v menu a v režime pauzy.}
+    \label{fig:ui_preview}
+\end{figure}
+
+% ============================================================================
+\section{Výsledky a testovanie}
+
+\textbf{Príprava prostredia a zostavenie:} Vývoj a preklad firmvéru prebiehal v prostredí Linux s nainštalovaným rámcom \textbf{ESP-IDF v6.1.1} (toolchain \texttt{xtensa-esp-elf}, \texttt{cmake}, \texttt{ninja}). Pre prístup k sériovému prevodníku dosky Wemos D1 R32 (\texttt{/dev/ttyUSB0}) bol používateľ pridaný do skupiny \texttt{dialout}. Zostavenie a nahranie firmvéru sa realizuje z koreňového adresára projektu príkazmi \texttt{idf.py set-target esp32} a \texttt{idf.py build flash monitor}.
+
+Projekt bol preložený pre cieľ \texttt{esp32} bez chýb a varovaní. Výsledný obraz \texttt{imp\_snake.bin} má veľkosť 187\,872\,B (17{,}9\,\% z 1\,MiB aplikačnej partície Flash), IRAM zaberá 42{,}2\,\% a statická DRAM 8{,}9\,\%.
+
+Na reálnej doske Wemos D1 R32 s nasadeným shieldom boli overené všetky funkcie: stabilný 60\,Hz obraz bez blikania a ghostingu, spoľahlivá reakcia tlačidiel bez zákmitov, rast po modrom jablku, skrátenie a presun červeného jablka, smrť pri dĺžke pod 5 článkov aj pri náraze do steny alebo tela, správne zobrazenie skóre a plynulé prepínanie medzi menu, hrou, pauzou a reštartom. Demonštračné video funkčnosti riešenia je dostupné na adrese \url{https://nextcloud.fit.vutbr.cz/s/QNTiAjBwEBpwWE6}.
+
+
+
+% ============================================================================
+\section{Využitie AI asistentov}
+
+Pri vypracovaní projektu bol s rozmyslom využitý AI asistent ako pomocný nástroj počas vývoja a ladenia. Konkrétne poslúžil na nasledujúce účely:
+\begin{itemize}[leftmargin=1.4em,itemsep=0.2em]
+    \item \textbf{Orientácia v hardvéri a zapojení pinov:} vysvetlenie schémy modulu Analog RGB LED Shield a funkcie jednotlivých signálov a GPIO pinov ESP32 (adresovanie dekodéra \texttt{74HCT154}, význam riadiacich pinov \texttt{\#EN}, \texttt{XLAT}, \texttt{\#BLANK}, mapovanie výstupov \texttt{TLC5947} na riadky matice a nutnosť interných pull-up rezistorov pre tlačidlá \texttt{SW1}--\texttt{SW4}).
+    \item \textbf{Vysvetlenie princípov a mechanizmov:} objasnenie fungovania časového multiplexovania bez ghostingu, synchronizácie dvojitého framebufferu, gamma korekcie jasu LED, softvérového debouncingu tlačidiel a použitých API z rámca ESP-IDF.
+    \item \textbf{Kontrola chýb a ladenie:} asistencia pri riešení problémov s prekladom a nahrávaním firmvéru (vrátane nastavenia prístupových práv k sériovému portu na Linuxe), kontrola okrajových situácií v hernej logike a sprehľadnenie kódu (odstránenie magických konštánt a zjednotenie štýlu).
+    \item \textbf{Úprava dokumentácie:} štylistická úprava, pomoc s formátovaním v LaTeXu a tvorbou tabuliek, blokovej schémy, diagramu stavového automatu a vizualizácie LED matice.
+\end{itemize}
+
+Všetky zmeny, herné pravidlá, ergonómia ovládania aj vizuálna podoba matice boli priebežne testované a overované priamo na zapojenom hardvéri.
+
+% ============================================================================
+\section{Záver}
+
+Herná konzola pre hru HAD na platforme ESP32 s modulom Analog RGB LED Shield bola úspešne implementovaná a otestovaná. Spĺňa všetky požiadavky zadania vrátane časového multiplexovania cez \texttt{74HCT154} a \texttt{TLC5947}, premennej dĺžky hada s dvoma druhmi potravy, ovládania štyrmi tlačidlami aj plynulých RGB efektov. Vďaka modulárnemu návrhu a pamäťovej rezerve možno riešenie v budúcnosti rozšíriť napríklad o ukladanie najvyššieho skóre do NVS alebo o Wi-Fi ovládanie.
+
+\end{document}

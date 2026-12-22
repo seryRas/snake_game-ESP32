@@ -1,9 +1,26 @@
 # ESP-IDF build & generated artifacts
 build/
+sdkconfig
 sdkconfig.old
 managed_components/
 
-# Editor / OS temp files
+# PlatformIO
+.pio/
+
+# LaTeX build artifacts
+*.aux
+*.fdb_latexmk
+*.fls
+*.log
+*.out
+*.synctex.gz
+*.toc
+
+# Submission / local archives
+*.zip
+
+# Editor / OS files
+.vscode/
 *.swp
 *~
 .DS_Store

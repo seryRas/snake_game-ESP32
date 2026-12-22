@@ -1,0 +1,6 @@
+# Exclude documentation sources from GitHub language statistics
+doc/* linguist-documentation
+
+# Mark FIT VUT IMP starter TLC5947 driver as vendored
+main/tlc5947.c linguist-vendored
+main/tlc5947.h linguist-vendored

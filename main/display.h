@@ -2,44 +2,27 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
 #include "esp_err.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
-#define DISPLAY_WIDTH   16
-#define DISPLAY_HEIGHT  8
-
-#define DISPLAY_FLIP_X  0
-#define DISPLAY_FLIP_Y  0
+#define MATRIX_WIDTH 16
+#define MATRIX_HEIGHT 8
 
 typedef struct {
     uint16_t r;
     uint16_t g;
     uint16_t b;
-} rgb12_t;
+} Rgb12;
 
-esp_err_t display_init(void);
+esp_err_t initDisplay(void);
+void setBrightness(uint8_t percent);
+Rgb12 rgb8To12(uint8_t r, uint8_t g, uint8_t b);
 
-void display_set_brightness(uint8_t percent);
+void clearScreen(void);
+void fillScreen(Rgb12 color);
+void drawPixel(int x, int y, Rgb12 color);
+void swapBuffers(void);
 
-rgb12_t display_rgb8(uint8_t r, uint8_t g, uint8_t b);
-
-void display_clear(void);
-
-void display_fill(rgb12_t color);
-
-void display_set_pixel(int x, int y, rgb12_t color);
-
-void display_present(void);
-
-void display_draw_char3x5(int x, int y, char ch, rgb12_t color);
-
-void display_draw_digit4x5(int x, int y, int digit, rgb12_t color);
-
-void display_draw_number_centered(int y, int value, rgb12_t color);
-
-#ifdef __cplusplus
-}
-#endif
+void drawChar3x5(int x, int y, char ch, Rgb12 color);
+void drawDigit4x5(int x, int y, int digit, Rgb12 color);
+void drawCenteredScore(int y, int value, Rgb12 color);

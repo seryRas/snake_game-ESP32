@@ -2,21 +2,19 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+
 #include "esp_err.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+#define PIN_SW1 22
+#define PIN_SW2 21
+#define PIN_SW3 26
+#define PIN_SW4 4
 
-#define BTN_PIN_SW1     22
-#define BTN_PIN_SW2     21
-#define BTN_PIN_SW3     26
-#define BTN_PIN_SW4     4
-
-#define BTN_GPIO_PAUSE  BTN_PIN_SW1
-#define BTN_GPIO_MENU   BTN_PIN_SW2
-#define BTN_GPIO_LEFT   BTN_PIN_SW3
-#define BTN_GPIO_RIGHT  BTN_PIN_SW4
+// sw1 pause/start, sw2 menu, sw3 left, sw4 right
+#define PIN_BTN_PAUSE PIN_SW1
+#define PIN_BTN_MENU PIN_SW2
+#define PIN_BTN_LEFT PIN_SW3
+#define PIN_BTN_RIGHT PIN_SW4
 
 typedef enum {
     BTN_PAUSE = 0,
@@ -24,19 +22,14 @@ typedef enum {
     BTN_LEFT,
     BTN_RIGHT,
     BTN_COUNT
-} button_id_t;
+} ButtonId;
 
 typedef struct {
-    uint8_t pressed_mask;
-    uint8_t held_mask;
-} button_events_t;
+    uint8_t justPressed;
+    uint8_t isHeld;
+} ButtonInput;
 
-#define BTN_BIT(id) ((uint8_t)(1u << (id)))
+#define BTN_MASK(id) ((uint8_t)(1u << (id)))
 
-esp_err_t buttons_init(void);
-
-void buttons_poll(button_events_t *out);
-
-#ifdef __cplusplus
-}
-#endif
+esp_err_t initButtons(void);
+void pollButtons(ButtonInput* input);

@@ -1,38 +1,52 @@
 #include "snake.h"
-#include "display.h"
-
-#include "esp_random.h"
-#include "esp_log.h"
 
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 
-static const char *TAG = "snake";
+#include "display.h"
+#include "esp_log.h"
+#include "esp_random.h"
 
-#define GRID_W              DISPLAY_WIDTH
-#define GRID_H              DISPLAY_HEIGHT
-#define MAX_SNAKE_LEN       (GRID_W * GRID_H)
+static const char* TAG = "snake";
 
-#define SNAKE_MIN_LEN       5
-#define SNAKE_START_LEN     5
+#define BOARD_W MATRIX_WIDTH
+#define BOARD_H MATRIX_HEIGHT
+#define MAX_CELLS (BOARD_W * BOARD_H)
 
-#define POISON_RELOCATE_STEPS   22
+#define MIN_SNAKE_LEN 5
+#define START_SNAKE_LEN 5
+#define POISON_MOVE_INTERVAL 22
 
-#define NUM_SPEED_LEVELS    4
-static const uint32_t SPEED_STEP_MS[NUM_SPEED_LEVELS] = { 290, 220, 160, 110 };
+// effect and state timings in ms
+#define EAT_EFFECT_MS 360u
+#define POISON_EFFECT_MS 420u
+#define EAT_GLOW_MAX 110u
+#define READY_DURATION_MS 650u
+#define DEATH_ANIM_MS 1100u
+#define DEATH_EDGE_FLASH_MS 350u
+#define VICTORY_ANIM_MS 2000u
+#define MENU_LOCKOUT_MS 300u
+#define RESTART_LOCKOUT_MS (DEATH_ANIM_MS + 200u)
+#define VICTORY_RESTART_MS (VICTORY_ANIM_MS + 200u)
+
+#define BLUE_APPLE_PULSE_MS 900u
+#define RED_APPLE_PULSE_MS 460u
+
+#define DIFFICULTY_COUNT 4
+static const uint32_t stepIntervalMs[DIFFICULTY_COUNT] = {360, 280, 200, 140};
 
 typedef enum {
     DIR_UP = 0,
     DIR_RIGHT = 1,
     DIR_DOWN = 2,
     DIR_LEFT = 3
-} dir_t;
+} Direction;
 
 typedef struct {
     int8_t x;
     int8_t y;
-} point_t;
+} Point;
 
 typedef enum {
     STATE_MENU = 0,
@@ -41,542 +55,611 @@ typedef enum {
     STATE_PAUSED,
     STATE_GAME_OVER,
     STATE_VICTORY
-} game_state_t;
+} GameState;
 
 typedef struct {
-    game_state_t state;
-    uint32_t state_time_ms;
-    uint32_t global_time_ms;
+    GameState state;
+    uint32_t stateTimeMs;
+    uint32_t uptimeMs;
 
-    int speed_idx;
+    int difficultyIdx;
 
-    point_t body[MAX_SNAKE_LEN];
-    int len;
-    dir_t dir;
+    Point body[MAX_CELLS];
+    int snakeLen;
+    Direction currentDir;
 
-    dir_t dir_queue[2];
-    int dir_queue_len;
+    Direction turnQueue[2];
+    int turnQueueCount;
 
-    point_t good_apple;
-    bool has_good_apple;
+    Point blueApple;
+    bool hasBlueApple;
 
-    point_t poison_apple;
-    bool has_poison_apple;
-    int poison_step_cnt;
+    Point redApple;
+    bool hasRedApple;
+    int poisonStepCounter;
 
     int score;
-    uint32_t step_accum_ms;
+    uint32_t stepTimerMs;
 
-    uint32_t eat_fx_ms;
-    uint32_t poison_fx_ms;
-    point_t last_fx_pos;
-} snake_game_t;
+    uint32_t eatEffectMs;
+    uint32_t poisonEffectMs;
+    Point effectOrigin;
+} SnakeGame;
 
-static snake_game_t g;
+static SnakeGame game;
 
-static uint8_t tri_wave(uint32_t time_ms, uint32_t period_ms, uint8_t min_val, uint8_t max_val) {
-    if (period_ms == 0 || max_val <= min_val) return max_val;
-    uint32_t phase = time_ms % period_ms;
-    uint32_t half = period_ms / 2;
-    uint32_t num = (phase < half) ? phase : (period_ms - phase);
-    uint32_t span = (uint32_t)(max_val - min_val);
-    return (uint8_t)(min_val + (num * span) / half);
+static uint8_t pulseEffect(uint32_t timeMs, uint32_t periodMs, uint8_t low,
+                           uint8_t high) {
+    if (periodMs == 0 || high <= low) return high;
+    uint32_t phase = timeMs % periodMs;
+    uint32_t half = periodMs / 2;
+    uint32_t pos = (phase < half) ? phase : (periodMs - phase);
+    return (uint8_t)(low + (pos * (uint32_t)(high - low)) / half);
 }
 
-static rgb12_t hsv_to_rgb12(uint8_t h, uint8_t s, uint8_t v) {
+static Rgb12 hsvToRgb12(uint8_t h, uint8_t s, uint8_t v) {
     if (s == 0) {
-        return display_rgb8(v, v, v);
+        return rgb8To12(v, v, v);
     }
-    uint8_t region = h / 43;
-    uint8_t rem = (uint8_t)((h - (region * 43)) * 6);
+    uint8_t sector = h / 43;
+    uint8_t rem = (uint8_t)((h - (sector * 43)) * 6);
 
     uint8_t p = (uint8_t)(((uint16_t)v * (255 - s)) >> 8);
-    uint8_t q = (uint8_t)(((uint16_t)v * (255 - (((uint16_t)s * rem) >> 8))) >> 8);
-    uint8_t t = (uint8_t)(((uint16_t)v * (255 - (((uint16_t)s * (255 - rem)) >> 8))) >> 8);
+    uint8_t q =
+        (uint8_t)(((uint16_t)v * (255 - (((uint16_t)s * rem) >> 8))) >> 8);
+    uint8_t t =
+        (uint8_t)(((uint16_t)v * (255 - (((uint16_t)s * (255 - rem)) >> 8))) >>
+                  8);
 
-    switch (region) {
-        case 0:  return display_rgb8(v, t, p);
-        case 1:  return display_rgb8(q, v, p);
-        case 2:  return display_rgb8(p, v, t);
-        case 3:  return display_rgb8(p, q, v);
-        case 4:  return display_rgb8(t, p, v);
-        default: return display_rgb8(v, p, q);
+    switch (sector) {
+        case 0:
+            return rgb8To12(v, t, p);
+        case 1:
+            return rgb8To12(q, v, p);
+        case 2:
+            return rgb8To12(p, v, t);
+        case 3:
+            return rgb8To12(p, q, v);
+        case 4:
+            return rgb8To12(t, p, v);
+        default:
+            return rgb8To12(v, p, q);
     }
 }
 
-static dir_t turn_left(dir_t d) {
-    return (dir_t)(((int)d + 3) & 3);
+static Direction rotateLeft(Direction dir) {
+    return (Direction)(((int)dir + 3) % 4);
 }
 
-static dir_t turn_right(dir_t d) {
-    return (dir_t)(((int)d + 1) & 3);
+static Direction rotateRight(Direction dir) {
+    return (Direction)(((int)dir + 1) % 4);
 }
 
-static point_t step_point(point_t p, dir_t d) {
-    switch (d) {
-        case DIR_UP:    p.y -= 1; break;
-        case DIR_DOWN:  p.y += 1; break;
-        case DIR_LEFT:  p.x -= 1; break;
-        case DIR_RIGHT: p.x += 1; break;
+static Point nextCell(Point pt, Direction dir) {
+    switch (dir) {
+        case DIR_UP:
+            pt.y -= 1;
+            break;
+        case DIR_DOWN:
+            pt.y += 1;
+            break;
+        case DIR_LEFT:
+            pt.x -= 1;
+            break;
+        case DIR_RIGHT:
+            pt.x += 1;
+            break;
     }
-    return p;
+    return pt;
 }
 
-static bool is_cell_on_snake(int x, int y, int check_len) {
-    for (int i = 0; i < check_len; ++i) {
-        if (g.body[i].x == x && g.body[i].y == y) {
+static bool isSnakeAt(int x, int y, int lengthToCheck) {
+    for (int i = 0; i < lengthToCheck; i++) {
+        if (game.body[i].x == x && game.body[i].y == y) {
             return true;
         }
     }
     return false;
 }
 
-static bool spawn_item(point_t *out, bool avoid_front_of_head) {
-    point_t free_cells[MAX_SNAKE_LEN];
-    int count = 0;
+static bool pickFreeCell(Point* out, bool keepAwayFromHead) {
+    Point freeCells[MAX_CELLS];
+    int freeCount = 0;
 
-    point_t ahead1 = step_point(g.body[0], g.dir);
-    point_t ahead2 = step_point(ahead1, g.dir);
+    Point front1 = nextCell(game.body[0], game.currentDir);
+    Point front2 = nextCell(front1, game.currentDir);
 
-    for (int y = 0; y < GRID_H; ++y) {
-        for (int x = 0; x < GRID_W; ++x) {
-            if (is_cell_on_snake(x, y, g.len)) continue;
-            if (g.has_good_apple && g.good_apple.x == x && g.good_apple.y == y) continue;
-            if (g.has_poison_apple && g.poison_apple.x == x && g.poison_apple.y == y) continue;
+    for (int y = 0; y < BOARD_H; y++) {
+        for (int x = 0; x < BOARD_W; x++) {
+            if (isSnakeAt(x, y, game.snakeLen)) continue;
+            if (game.hasBlueApple && game.blueApple.x == x &&
+                game.blueApple.y == y)
+                continue;
+            if (game.hasRedApple && game.redApple.x == x &&
+                game.redApple.y == y)
+                continue;
 
-            if (avoid_front_of_head) {
-                if ((x == ahead1.x && y == ahead1.y) || (x == ahead2.x && y == ahead2.y)) {
+            if (keepAwayFromHead) {
+                if ((x == front1.x && y == front1.y) ||
+                    (x == front2.x && y == front2.y)) {
                     continue;
                 }
             }
-            free_cells[count++] = (point_t){ (int8_t)x, (int8_t)y };
+            freeCells[freeCount++] = (Point){(int8_t)x, (int8_t)y};
         }
     }
 
-    if (count == 0) {
-
-        if (avoid_front_of_head) {
-            return spawn_item(out, false);
-        }
-        return false;
+    if (freeCount == 0) {
+        return keepAwayFromHead ? pickFreeCell(out, false) : false;
     }
 
-    uint32_t idx = esp_random() % (uint32_t)count;
-    *out = free_cells[idx];
+    *out = freeCells[esp_random() % (uint32_t)freeCount];
     return true;
 }
 
-static void queue_relative_turn(bool right) {
-    if (g.dir_queue_len >= 2) {
-        return;
+// store up to 2 turns
+static void enqueueTurn(bool toRight) {
+    if (game.turnQueueCount >= 2) return;
+    Direction baseDir = (game.turnQueueCount > 0)
+                            ? game.turnQueue[game.turnQueueCount - 1]
+                            : game.currentDir;
+    game.turnQueue[game.turnQueueCount++] =
+        toRight ? rotateRight(baseDir) : rotateLeft(baseDir);
+}
+
+static void recalculateScore(void) {
+    game.score = (game.snakeLen > START_SNAKE_LEN)
+                     ? (game.snakeLen - START_SNAKE_LEN)
+                     : 0;
+}
+
+static void setState(GameState next) {
+    game.state = next;
+    game.stateTimeMs = 0;
+}
+
+static void startMatch(void) {
+    game.snakeLen = START_SNAKE_LEN;
+    game.currentDir = DIR_RIGHT;
+    game.turnQueueCount = 0;
+    game.score = 0;
+    game.stepTimerMs = 0;
+    game.eatEffectMs = 0;
+    game.poisonEffectMs = 0;
+
+    for (int i = 0; i < game.snakeLen; i++) {
+        game.body[i] = (Point){(int8_t)(5 - i), 3};
     }
-    dir_t last_planned = (g.dir_queue_len > 0) ? g.dir_queue[g.dir_queue_len - 1] : g.dir;
-    g.dir_queue[g.dir_queue_len++] = right ? turn_right(last_planned) : turn_left(last_planned);
+
+    game.hasBlueApple = false;
+    game.hasRedApple = false;
+    game.hasBlueApple = pickFreeCell(&game.blueApple, false);
+    game.hasRedApple = pickFreeCell(&game.redApple, true);
+    game.poisonStepCounter = 0;
+
+    ESP_LOGI(TAG, "Match started (difficulty=%d, step=%lums)",
+             game.difficultyIdx + 1,
+             (unsigned long)stepIntervalMs[game.difficultyIdx]);
+    setState(STATE_READY);
 }
 
-static void update_score_from_len(void) {
-    g.score = (g.len > SNAKE_START_LEN) ? (g.len - SNAKE_START_LEN) : 0;
-}
-
-static void enter_state(game_state_t next) {
-    g.state = next;
-    g.state_time_ms = 0;
-}
-
-static void start_new_game(void) {
-    g.len = SNAKE_START_LEN;
-    g.dir = DIR_RIGHT;
-    g.dir_queue_len = 0;
-    g.score = 0;
-    g.step_accum_ms = 0;
-    g.eat_fx_ms = 0;
-    g.poison_fx_ms = 0;
-
-    for (int i = 0; i < g.len; ++i) {
-        g.body[i] = (point_t){ (int8_t)(5 - i), 3 };
-    }
-
-    g.has_good_apple = false;
-    g.has_poison_apple = false;
-    g.has_good_apple = spawn_item(&g.good_apple, false);
-    g.has_poison_apple = spawn_item(&g.poison_apple, true);
-    g.poison_step_cnt = 0;
-
-    ESP_LOGI(TAG, "New game started (speed=%d, step=%lums)",
-             g.speed_idx + 1, (unsigned long)SPEED_STEP_MS[g.speed_idx]);
-    enter_state(STATE_READY);
-}
-
-static void handle_turn_buttons(uint8_t pressed_mask) {
-    bool left  = (pressed_mask & BTN_BIT(BTN_LEFT)) != 0;
-    bool right = (pressed_mask & BTN_BIT(BTN_RIGHT)) != 0;
+static void processTurnInput(uint8_t pressedMask) {
+    bool left = (pressedMask & BTN_MASK(BTN_LEFT)) != 0;
+    bool right = (pressedMask & BTN_MASK(BTN_RIGHT)) != 0;
     if (left && !right) {
-        queue_relative_turn(false);
+        enqueueTurn(false);
     } else if (right && !left) {
-        queue_relative_turn(true);
+        enqueueTurn(true);
     }
 }
 
-static void step_snake(void) {
-
-    if (g.dir_queue_len > 0) {
-        g.dir = g.dir_queue[0];
-        g.dir_queue[0] = g.dir_queue[1];
-        g.dir_queue_len--;
+static void advanceSnake(void) {
+    if (game.turnQueueCount > 0) {
+        game.currentDir = game.turnQueue[0];
+        game.turnQueue[0] = game.turnQueue[1];
+        game.turnQueueCount--;
     }
 
-    point_t next_head = step_point(g.body[0], g.dir);
+    Point nextHead = nextCell(game.body[0], game.currentDir);
 
-    if (next_head.x < 0 || next_head.x >= GRID_W || next_head.y < 0 || next_head.y >= GRID_H) {
-        update_score_from_len();
-        ESP_LOGI(TAG, "Wall collision! Score=%d, len=%d", g.score, g.len);
-        enter_state(STATE_GAME_OVER);
+    // wall collision
+    if (nextHead.x < 0 || nextHead.x >= BOARD_W || nextHead.y < 0 ||
+        nextHead.y >= BOARD_H) {
+        recalculateScore();
+        ESP_LOGI(TAG, "Wall hit (score=%d, len=%d)", game.score, game.snakeLen);
+        setState(STATE_GAME_OVER);
         return;
     }
 
-    bool eating_good   = g.has_good_apple   && (next_head.x == g.good_apple.x   && next_head.y == g.good_apple.y);
-    bool eating_poison = g.has_poison_apple && (next_head.x == g.poison_apple.x && next_head.y == g.poison_apple.y);
+    bool hitBlue = game.hasBlueApple && (nextHead.x == game.blueApple.x &&
+                                         nextHead.y == game.blueApple.y);
+    bool hitRed = game.hasRedApple && (nextHead.x == game.redApple.x &&
+                                       nextHead.y == game.redApple.y);
 
-    int check_len = eating_good ? g.len : (g.len - 1);
-    if (is_cell_on_snake(next_head.x, next_head.y, check_len)) {
-        update_score_from_len();
-        ESP_LOGI(TAG, "Self collision! Score=%d, len=%d", g.score, g.len);
-        enter_state(STATE_GAME_OVER);
+    // self collision
+    int bodyCheckLen = hitBlue ? game.snakeLen : (game.snakeLen - 1);
+    if (isSnakeAt(nextHead.x, nextHead.y, bodyCheckLen)) {
+        recalculateScore();
+        ESP_LOGI(TAG, "Self hit (score=%d, len=%d)", game.score, game.snakeLen);
+        setState(STATE_GAME_OVER);
         return;
     }
 
-    int new_len = g.len;
-    if (eating_good && new_len < MAX_SNAKE_LEN) {
-        new_len++;
+    // shift body segments forward
+    int targetLen = game.snakeLen;
+    if (hitBlue && targetLen < MAX_CELLS) {
+        targetLen++;
     }
-    for (int i = new_len - 1; i > 0; --i) {
-        g.body[i] = g.body[i - 1];
+    for (int i = targetLen - 1; i > 0; i--) {
+        game.body[i] = game.body[i - 1];
     }
-    g.body[0] = next_head;
-    g.len = new_len;
+    game.body[0] = nextHead;
+    game.snakeLen = targetLen;
 
-    if (eating_good) {
-        update_score_from_len();
-        g.eat_fx_ms = 360;
-        g.last_fx_pos = next_head;
-        g.has_good_apple = false;
+    // handle apples
+    if (hitBlue) {
+        recalculateScore();
+        game.eatEffectMs = EAT_EFFECT_MS;
+        game.effectOrigin = nextHead;
+        game.hasBlueApple = false;
 
-        ESP_LOGI(TAG, "Ate blue apple! Score=%d, len=%d", g.score, g.len);
+        ESP_LOGI(TAG, "Blue apple eaten (score=%d, len=%d)", game.score,
+                 game.snakeLen);
 
-        if (g.len >= MAX_SNAKE_LEN) {
-            enter_state(STATE_VICTORY);
+        if (game.snakeLen >= MAX_CELLS) {
+            setState(STATE_VICTORY);
             return;
         }
-        g.has_good_apple = spawn_item(&g.good_apple, false);
-        if (!g.has_good_apple) {
-            enter_state(STATE_VICTORY);
+        game.hasBlueApple = pickFreeCell(&game.blueApple, false);
+        if (!game.hasBlueApple) {
+            setState(STATE_VICTORY);
             return;
         }
-
-        if (!g.has_poison_apple) {
-            g.has_poison_apple = spawn_item(&g.poison_apple, true);
-            g.poison_step_cnt = 0;
+        if (!game.hasRedApple) {
+            game.hasRedApple = pickFreeCell(&game.redApple, true);
+            game.poisonStepCounter = 0;
         }
-    } else if (eating_poison) {
-        g.len--;
-        update_score_from_len();
-        g.poison_fx_ms = 420;
-        g.last_fx_pos = next_head;
-        g.has_poison_apple = false;
-        g.poison_step_cnt = 0;
+    } else if (hitRed) {
+        game.snakeLen--;
+        recalculateScore();
+        game.poisonEffectMs = POISON_EFFECT_MS;
+        game.effectOrigin = nextHead;
+        game.hasRedApple = false;
+        game.poisonStepCounter = 0;
 
-        ESP_LOGI(TAG, "Ate red poisoned apple! Score=%d, len=%d", g.score, g.len);
+        ESP_LOGI(TAG, "Red apple eaten (score=%d, len=%d)", game.score,
+                 game.snakeLen);
 
-        if (g.len < SNAKE_MIN_LEN) {
-            ESP_LOGI(TAG, "Length dropped below %d -> Game Over! Score=%d", SNAKE_MIN_LEN, g.score);
-            enter_state(STATE_GAME_OVER);
+        // snake dies below 5 segments
+        if (game.snakeLen < MIN_SNAKE_LEN) {
+            ESP_LOGI(TAG, "Snake died below min length %d", MIN_SNAKE_LEN);
+            setState(STATE_GAME_OVER);
             return;
         }
-        g.has_poison_apple = spawn_item(&g.poison_apple, true);
+        game.hasRedApple = pickFreeCell(&game.redApple, true);
     } else {
-
-        g.poison_step_cnt++;
-        if (g.poison_step_cnt >= POISON_RELOCATE_STEPS) {
-            g.poison_step_cnt = 0;
-            g.has_poison_apple = false;
-            g.has_poison_apple = spawn_item(&g.poison_apple, true);
+        // move red apple every 22 moves
+        game.poisonStepCounter++;
+        if (game.poisonStepCounter >= POISON_MOVE_INTERVAL) {
+            game.poisonStepCounter = 0;
+            game.hasRedApple = false;
+            game.hasRedApple = pickFreeCell(&game.redApple, true);
         }
     }
 }
 
-static void render_board(bool dimmed) {
-    uint8_t dim_div = dimmed ? 4 : 1;
+static void drawBoard(bool paused) {
+    uint8_t dimFactor = paused ? 4 : 1;
 
-    if (!dimmed && (g.eat_fx_ms > 0 || g.poison_fx_ms > 0)) {
-        bool is_poison = (g.poison_fx_ms > 0);
-        uint32_t fx_t = is_poison ? g.poison_fx_ms : g.eat_fx_ms;
-        uint8_t intensity = (uint8_t)((fx_t * 110u) / (is_poison ? 420u : 360u));
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
+    // eaten apple effect
+    if (!paused && (game.eatEffectMs > 0 || game.poisonEffectMs > 0)) {
+        bool poisoned = (game.poisonEffectMs > 0);
+        uint32_t remMs = poisoned ? game.poisonEffectMs : game.eatEffectMs;
+        uint32_t totalMs = poisoned ? POISON_EFFECT_MS : EAT_EFFECT_MS;
+        uint8_t glowLevel = (uint8_t)((remMs * EAT_GLOW_MAX) / totalMs);
+
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
                 if (dx == 0 && dy == 0) continue;
-                rgb12_t glow = is_poison
-                    ? display_rgb8(intensity, 0, 0)
-                    : display_rgb8(0, intensity / 3, intensity);
-                display_set_pixel(g.last_fx_pos.x + dx, g.last_fx_pos.y + dy, glow);
+                Rgb12 glow = poisoned ? rgb8To12(glowLevel, 0, 0)
+                                      : rgb8To12(0, glowLevel / 3, glowLevel);
+                drawPixel(game.effectOrigin.x + dx, game.effectOrigin.y + dy,
+                          glow);
             }
         }
     }
 
-    if (g.has_good_apple) {
-        uint8_t pulse = tri_wave(g.global_time_ms, 900, 110, 255);
-        uint8_t b = (uint8_t)(pulse / dim_div);
-        uint8_t gr = (uint8_t)(((uint16_t)pulse * 35u / 255u) / dim_div);
-        display_set_pixel(g.good_apple.x, g.good_apple.y, display_rgb8(0, gr, b));
+    if (game.hasBlueApple) {
+        uint8_t pulse =
+            pulseEffect(game.uptimeMs, BLUE_APPLE_PULSE_MS, 110, 255);
+        uint8_t b = (uint8_t)(pulse / dimFactor);
+        uint8_t g = (uint8_t)(((uint16_t)pulse * 35u / 255u) / dimFactor);
+        drawPixel(game.blueApple.x, game.blueApple.y, rgb8To12(0, g, b));
     }
 
-    if (g.has_poison_apple) {
-        uint8_t pulse = tri_wave(g.global_time_ms, 460, 70, 255);
-        uint8_t r = (uint8_t)(pulse / dim_div);
-        display_set_pixel(g.poison_apple.x, g.poison_apple.y, display_rgb8(r, 0, 0));
+    if (game.hasRedApple) {
+        uint8_t pulse = pulseEffect(game.uptimeMs, RED_APPLE_PULSE_MS, 70, 255);
+        uint8_t r = (uint8_t)(pulse / dimFactor);
+        drawPixel(game.redApple.x, game.redApple.y, rgb8To12(r, 0, 0));
     }
 
-    for (int i = g.len - 1; i >= 0; --i) {
-        uint8_t r, gr, b;
+    for (int i = game.snakeLen - 1; i >= 0; i--) {
+        uint8_t r, g, b;
         if (i == 0) {
-
-            if (!dimmed && g.poison_fx_ms > 200) {
-                r = 255; gr = 50; b = 30;
-            } else if (!dimmed && g.eat_fx_ms > 180) {
-                r = 120; gr = 255; b = 255;
+            if (!paused && game.poisonEffectMs >
+                               POISON_EFFECT_MS / 2) {  // bad apple eaten
+                r = 255;
+                g = 50;
+                b = 30;
+            } else if (!paused && game.eatEffectMs >
+                                      EAT_EFFECT_MS / 2) {  // good apple eaten
+                r = 120;
+                g = 255;
+                b = 255;
             } else {
-                r = 150; gr = 255; b = 90;
+                // head
+                r = 0;
+                g = 255;
+                b = 150;
             }
         } else {
+            // body
+            r = 0;
+            g = 220;
+            b = 0;
 
-            int denom = (g.len > 2) ? (g.len - 1) : 1;
-            uint16_t pos = (uint16_t)((i * 255) / denom);
-            r  = (uint8_t)(25 - (pos * 25) / 255);
-            gr = (uint8_t)(245 - (pos * 170) / 255);
-            b  = 0;
-
-            if (!dimmed && g.eat_fx_ms > 0) {
-                int wave_idx = (int)(((360 - g.eat_fx_ms) * (uint32_t)g.len) / 360u);
-                if (i == wave_idx || i == wave_idx + 1) {
-                    gr = 255;
-                    b  = 190;
+            // effect of apple going through body
+            if (!paused && game.eatEffectMs > 0) {
+                int wavePos = (int)(((EAT_EFFECT_MS - game.eatEffectMs) *
+                                     (uint32_t)game.snakeLen) /
+                                    EAT_EFFECT_MS);
+                if (i == wavePos || i == wavePos + 1) {
+                    g = 255;
+                    b = 190;
                 }
             }
         }
-        display_set_pixel(g.body[i].x, g.body[i].y,
-                          display_rgb8(r / dim_div, gr / dim_div, b / dim_div));
+        drawPixel(game.body[i].x, game.body[i].y,
+                  rgb8To12(r / dimFactor, g / dimFactor, b / dimFactor));
     }
 }
 
-static void render_menu(void) {
-    display_clear();
+static void drawMenu(void) {
+    clearScreen();
 
-    rgb12_t spd_color;
-    switch (g.speed_idx) {
-        case 0:  spd_color = display_rgb8(40, 255, 80);  break;
-        case 1:  spd_color = display_rgb8(255, 220, 0);  break;
-        case 2:  spd_color = display_rgb8(255, 95, 0);   break;
-        default: spd_color = display_rgb8(255, 20, 20);  break;
+    Rgb12 levelColor;
+    switch (game.difficultyIdx) {
+        case 0:
+            levelColor = rgb8To12(40, 255, 80);
+            break;
+        case 1:
+            levelColor = rgb8To12(255, 220, 0);
+            break;
+        case 2:
+            levelColor = rgb8To12(255, 95, 0);
+            break;
+        default:
+            levelColor = rgb8To12(255, 20, 20);
+            break;
     }
 
-    uint8_t arr_v = tri_wave(g.global_time_ms, 800, 50, 180);
-    rgb12_t arr_col = display_rgb8(arr_v, arr_v, arr_v);
-    display_set_pixel(2, 3, arr_col);
-    display_set_pixel(3, 2, arr_col);
-    display_set_pixel(3, 4, arr_col);
+    uint8_t arrowVal = pulseEffect(game.uptimeMs, 800, 50, 180);
+    Rgb12 arrowColor = rgb8To12(arrowVal, arrowVal, arrowVal);
 
-    display_set_pixel(13, 3, arr_col);
-    display_set_pixel(12, 2, arr_col);
-    display_set_pixel(12, 4, arr_col);
+    drawPixel(2, 3, arrowColor);
+    drawPixel(3, 2, arrowColor);
+    drawPixel(3, 4, arrowColor);
 
-    display_draw_digit4x5(6, 1, g.speed_idx + 1, spd_color);
+    drawPixel(13, 3, arrowColor);
+    drawPixel(12, 2, arrowColor);
+    drawPixel(12, 4, arrowColor);
 
-    for (int i = 0; i < NUM_SPEED_LEVELS; ++i) {
-        rgb12_t dot = (i <= g.speed_idx) ? spd_color : display_rgb8(35, 35, 45);
-        display_set_pixel(3 + i * 3, GRID_H - 1, dot);
-    }
-}
+    drawDigit4x5(6, 1, game.difficultyIdx + 1, levelColor);
 
-static void render_paused(void) {
-    display_clear();
-    render_board(true);
-
-    uint8_t v = tri_wave(g.global_time_ms, 900, 90, 255);
-    rgb12_t col = display_rgb8(v, v, 255);
-    for (int y = 2; y <= 5; ++y) {
-        display_set_pixel(5, y, col);
-        display_set_pixel(6, y, col);
-        display_set_pixel(9, y, col);
-        display_set_pixel(10, y, col);
+    for (int i = 0; i < DIFFICULTY_COUNT; i++) {
+        Rgb12 dot =
+            (i <= game.difficultyIdx) ? levelColor : rgb8To12(35, 35, 45);
+        drawPixel(3 + i * 3, BOARD_H - 1, dot);
     }
 }
 
-static void render_game_over(void) {
-    display_clear();
+static void drawPauseOverlay(void) {
+    clearScreen();
+    drawBoard(true);
 
-    if (g.state_time_ms < 1100) {
-        bool flash = ((g.state_time_ms / 110) % 2) == 0;
-        int vanished = (int)((g.state_time_ms * (uint32_t)(g.len + 1)) / 1100u);
+    uint8_t val = pulseEffect(game.uptimeMs, 900, 90, 255);
+    Rgb12 iconColor = rgb8To12(val, val, 255);
+    for (int y = 2; y <= 5; y++) {
+        drawPixel(5, y, iconColor);
+        drawPixel(6, y, iconColor);
+        drawPixel(9, y, iconColor);
+        drawPixel(10, y, iconColor);
+    }
+}
 
-        for (int i = vanished; i < g.len; ++i) {
-            rgb12_t c = flash ? display_rgb8(255, 25, 0) : display_rgb8(160, 40, 0);
-            display_set_pixel(g.body[i].x, g.body[i].y, c);
+static void drawGameOver(void) {
+    clearScreen();
+
+    if (game.stateTimeMs < DEATH_ANIM_MS) {
+        bool flash = ((game.stateTimeMs / 110) % 2) == 0;
+        int dissolved =
+            (int)((game.stateTimeMs * (uint32_t)(game.snakeLen + 1)) /
+                  DEATH_ANIM_MS);
+        // dissolving snake
+        for (int i = dissolved; i < game.snakeLen; i++) {
+            Rgb12 segColor =
+                flash ? rgb8To12(255, 25, 0) : rgb8To12(160, 40, 0);
+            drawPixel(game.body[i].x, game.body[i].y, segColor);
         }
-
-        if (g.state_time_ms < 350) {
-            uint8_t br = (uint8_t)(((350 - g.state_time_ms) * 180u) / 350u);
-            rgb12_t border = display_rgb8(br, 0, 0);
-            for (int x = 0; x < GRID_W; ++x) {
-                display_set_pixel(x, 0, border);
-                display_set_pixel(x, GRID_H - 1, border);
+        // red border around screen
+        if (game.stateTimeMs < DEATH_EDGE_FLASH_MS) {
+            uint8_t edgeVal =
+                (uint8_t)(((DEATH_EDGE_FLASH_MS - game.stateTimeMs) * 180u) /
+                          DEATH_EDGE_FLASH_MS);
+            Rgb12 edgeColor = rgb8To12(edgeVal, 0, 0);
+            for (int x = 0; x < BOARD_W; x++) {
+                drawPixel(x, 0, edgeColor);
+                drawPixel(x, BOARD_H - 1, edgeColor);
             }
-            for (int y = 0; y < GRID_H; ++y) {
-                display_set_pixel(0, y, border);
-                display_set_pixel(GRID_W - 1, y, border);
+            for (int y = 0; y < BOARD_H; y++) {
+                drawPixel(0, y, edgeColor);
+                drawPixel(BOARD_W - 1, y, edgeColor);
             }
         }
         return;
     }
 
-    uint8_t num_v = tri_wave(g.global_time_ms, 1000, 170, 255);
-    display_draw_number_centered(2, g.score, display_rgb8(num_v, (uint8_t)(num_v * 200 / 255), 40));
+    uint8_t scoreVal = pulseEffect(game.uptimeMs, 1000, 170, 255);
+    drawCenteredScore(2, game.score,
+                      rgb8To12(scoreVal, (uint8_t)(scoreVal * 200 / 255), 40));
 }
 
-static void render_victory(void) {
-    display_clear();
-    if (g.state_time_ms < 2000) {
-        for (int y = 0; y < GRID_H; ++y) {
-            for (int x = 0; x < GRID_W; ++x) {
-                uint8_t hue = (uint8_t)((g.global_time_ms / 8 + (uint32_t)(x * 12 + y * 16)) & 0xFF);
-                display_set_pixel(x, y, hsv_to_rgb12(hue, 240, 220));
+static void drawVictory(void) {
+    clearScreen();
+    if (game.stateTimeMs < VICTORY_ANIM_MS) {
+        for (int y = 0; y < BOARD_H; y++) {
+            for (int x = 0; x < BOARD_W; x++) {
+                uint8_t hue = (uint8_t)((game.uptimeMs / 8 +
+                                         (uint32_t)(x * 12 + y * 16)) &
+                                        0xFF);
+                drawPixel(x, y, hsvToRgb12(hue, 240, 220));
             }
         }
     } else {
-        display_draw_number_centered(2, g.score, display_rgb8(80, 255, 160));
+        drawCenteredScore(2, game.score, rgb8To12(80, 255, 160));
     }
 }
 
-void snake_init(void) {
-    memset(&g, 0, sizeof(g));
-    g.speed_idx = 1;
-    enter_state(STATE_MENU);
-    ESP_LOGI(TAG, "Snake initialized -> MENU");
+void initGame(void) {
+    memset(&game, 0, sizeof(game));
+    game.difficultyIdx = 1;
+    setState(STATE_MENU);
 }
 
-void snake_tick(uint32_t dt_ms, const button_events_t *ev) {
-    g.global_time_ms += dt_ms;
-    g.state_time_ms  += dt_ms;
+// main game state
+void updateGame(uint32_t dtMs, const ButtonInput* input) {
+    game.uptimeMs += dtMs;
+    game.stateTimeMs += dtMs;
 
-    if (g.eat_fx_ms > dt_ms)    g.eat_fx_ms -= dt_ms;    else g.eat_fx_ms = 0;
-    if (g.poison_fx_ms > dt_ms) g.poison_fx_ms -= dt_ms; else g.poison_fx_ms = 0;
+    if (game.eatEffectMs > dtMs)
+        game.eatEffectMs -= dtMs;
+    else
+        game.eatEffectMs = 0;
+    if (game.poisonEffectMs > dtMs)
+        game.poisonEffectMs -= dtMs;
+    else
+        game.poisonEffectMs = 0;
 
-    switch (g.state) {
+    uint8_t pressed = input->justPressed;
+
+    switch (game.state) {
         case STATE_MENU:
-            if (ev->pressed_mask & BTN_BIT(BTN_LEFT)) {
-                g.speed_idx = (g.speed_idx + NUM_SPEED_LEVELS - 1) % NUM_SPEED_LEVELS;
-                ESP_LOGI(TAG, "Menu speed -> %d", g.speed_idx + 1);
-            } else if (ev->pressed_mask & BTN_BIT(BTN_RIGHT)) {
-                g.speed_idx = (g.speed_idx + 1) % NUM_SPEED_LEVELS;
-                ESP_LOGI(TAG, "Menu speed -> %d", g.speed_idx + 1);
-            } else if (ev->pressed_mask & BTN_BIT(BTN_PAUSE)) {
-                start_new_game();
+            if (pressed & BTN_MASK(BTN_LEFT)) {
+                game.difficultyIdx =
+                    (game.difficultyIdx + DIFFICULTY_COUNT - 1) %
+                    DIFFICULTY_COUNT;
+            } else if (pressed & BTN_MASK(BTN_RIGHT)) {
+                game.difficultyIdx =
+                    (game.difficultyIdx + 1) % DIFFICULTY_COUNT;
+            } else if (pressed & BTN_MASK(BTN_PAUSE)) {
+                startMatch();
             }
-            render_menu();
+            drawMenu();
             break;
 
         case STATE_READY:
-            if (ev->pressed_mask & BTN_BIT(BTN_MENU)) {
-                enter_state(STATE_MENU);
-                render_menu();
+            if (pressed & BTN_MASK(BTN_MENU)) {
+                setState(STATE_MENU);
+                drawMenu();
                 break;
             }
-
-            handle_turn_buttons(ev->pressed_mask);
-            if (g.state_time_ms >= 650 || (ev->pressed_mask & (BTN_BIT(BTN_LEFT) | BTN_BIT(BTN_RIGHT)))) {
-                enter_state(STATE_PLAYING);
+            processTurnInput(pressed);
+            if (game.stateTimeMs >= READY_DURATION_MS ||
+                (pressed & (BTN_MASK(BTN_LEFT) | BTN_MASK(BTN_RIGHT)))) {
+                setState(STATE_PLAYING);
             }
-            display_clear();
-            render_board(false);
-
-            if (((g.state_time_ms / 120) % 2) == 0) {
-                display_set_pixel(g.body[0].x, g.body[0].y, display_rgb8(255, 255, 255));
+            clearScreen();
+            drawBoard(false);
+            if (((game.stateTimeMs / 120) % 2) == 0) {
+                drawPixel(game.body[0].x, game.body[0].y,
+                          rgb8To12(255, 255, 255));
             }
             break;
 
         case STATE_PLAYING:
-            if (ev->pressed_mask & BTN_BIT(BTN_MENU)) {
-                ESP_LOGI(TAG, "Back to MENU");
-                enter_state(STATE_MENU);
-                render_menu();
+            if (pressed & BTN_MASK(BTN_MENU)) {
+                setState(STATE_MENU);
+                drawMenu();
                 break;
             }
-            if (ev->pressed_mask & BTN_BIT(BTN_PAUSE)) {
-                enter_state(STATE_PAUSED);
-                ESP_LOGI(TAG, "Game paused");
-                render_paused();
+            if (pressed & BTN_MASK(BTN_PAUSE)) {
+                setState(STATE_PAUSED);
+                drawPauseOverlay();
                 break;
             }
 
-            handle_turn_buttons(ev->pressed_mask);
+            processTurnInput(pressed);
 
-            g.step_accum_ms += dt_ms;
-            uint32_t step_ms = SPEED_STEP_MS[g.speed_idx];
-            if (g.step_accum_ms >= step_ms) {
-                g.step_accum_ms -= step_ms;
-                step_snake();
+            game.stepTimerMs += dtMs;
+            uint32_t stepMs = stepIntervalMs[game.difficultyIdx];
+            if (game.stepTimerMs >= stepMs) {
+                game.stepTimerMs -= stepMs;
+                advanceSnake();
             }
 
-            if (g.state == STATE_PLAYING) {
-                display_clear();
-                render_board(false);
-            } else if (g.state == STATE_GAME_OVER) {
-                render_game_over();
-            } else if (g.state == STATE_VICTORY) {
-                render_victory();
+            if (game.state == STATE_PLAYING) {
+                clearScreen();
+                drawBoard(false);
+            } else if (game.state == STATE_GAME_OVER) {
+                drawGameOver();
+            } else if (game.state == STATE_VICTORY) {
+                drawVictory();
             }
             break;
 
         case STATE_PAUSED:
-            if (ev->pressed_mask & BTN_BIT(BTN_MENU)) {
-                ESP_LOGI(TAG, "Pause -> MENU");
-                enter_state(STATE_MENU);
-                render_menu();
-            } else if (ev->pressed_mask & BTN_BIT(BTN_PAUSE)) {
-                ESP_LOGI(TAG, "Game resumed");
-                enter_state(STATE_PLAYING);
-                display_clear();
-                render_board(false);
+            if (pressed & BTN_MASK(BTN_MENU)) {
+                setState(STATE_MENU);
+                drawMenu();
+            } else if (pressed & BTN_MASK(BTN_PAUSE)) {
+                setState(STATE_PLAYING);
+                clearScreen();
+                drawBoard(false);
             } else {
-                render_paused();
+                drawPauseOverlay();
             }
             break;
 
         case STATE_GAME_OVER:
-
-            if (g.state_time_ms >= 300 && (ev->pressed_mask & BTN_BIT(BTN_MENU))) {
-                enter_state(STATE_MENU);
-                render_menu();
-            } else if (g.state_time_ms >= 1300 && (ev->pressed_mask & BTN_BIT(BTN_PAUSE))) {
-                start_new_game();
-                display_clear();
-                render_board(false);
+            if (game.stateTimeMs >= MENU_LOCKOUT_MS &&
+                (pressed & BTN_MASK(BTN_MENU))) {
+                setState(STATE_MENU);
+                drawMenu();
+            } else if (game.stateTimeMs >= RESTART_LOCKOUT_MS &&
+                       (pressed & BTN_MASK(BTN_PAUSE))) {
+                startMatch();
+                clearScreen();
+                drawBoard(false);
             } else {
-                render_game_over();
+                drawGameOver();
             }
             break;
 
         case STATE_VICTORY:
-            if (g.state_time_ms >= 300 && (ev->pressed_mask & BTN_BIT(BTN_MENU))) {
-                enter_state(STATE_MENU);
-                render_menu();
-            } else if (g.state_time_ms >= 2200 && (ev->pressed_mask & BTN_BIT(BTN_PAUSE))) {
-                start_new_game();
-                display_clear();
-                render_board(false);
+            if (game.stateTimeMs >= MENU_LOCKOUT_MS &&
+                (pressed & BTN_MASK(BTN_MENU))) {
+                setState(STATE_MENU);
+                drawMenu();
+            } else if (game.stateTimeMs >= VICTORY_RESTART_MS &&
+                       (pressed & BTN_MASK(BTN_PAUSE))) {
+                startMatch();
+                clearScreen();
+                drawBoard(false);
             } else {
-                render_victory();
+                drawVictory();
             }
             break;
     }
 
-    display_present();
+    swapBuffers();
 }
